@@ -1,0 +1,7 @@
+.build/
+dist/
+.DS_Store
+._*
+*.dmg
+*.swp
+assets/tagcraft-1024-hig.png
