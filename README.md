@@ -29,4 +29,4 @@ Built with SwiftUI & AppKit (`arm64` + `x86_64` Universal, macOS 13.0+).
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+[AI Equilibrium License 1.0 (AEL-1.0)](https://github.com/mofinnear/ai-equilibrium-license) — see [LICENSE](LICENSE).
