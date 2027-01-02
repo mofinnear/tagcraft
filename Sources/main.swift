@@ -1145,6 +1145,9 @@ final class TagCraftStore: ObservableObject {
             return false
         }
         var finalText = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !finalText.isEmpty else {
+            return false
+        }
         if !prefix.isEmpty && !finalText.lowercased().hasPrefix(prefix.lowercased()) {
             finalText = "\(prefix), \(finalText)"
         }
@@ -1247,10 +1250,13 @@ final class TagCraftStore: ObservableObject {
             throw NSError(domain: "TagCraft", code: 2, userInfo: [NSLocalizedDescriptionKey: "AI 返回格式不兼容（缺少 choices[0].message），请确认使用的是 OpenAI Chat Completions 兼容接口"])
         }
         if let content = msg["content"] as? String {
-            return content
+            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
         }
         if let blocks = msg["content"] as? [[String: Any]] {
-            let textParts = blocks.compactMap { $0["text"] as? String }
+            let textParts = blocks.compactMap { ($0["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             if !textParts.isEmpty {
                 return textParts.joined(separator: "\n")
             }

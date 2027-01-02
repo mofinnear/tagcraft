@@ -848,10 +848,28 @@ final class AnnotationManager: ObservableObject {
         }
 
         var parsedArray: [[String: Any]]? = nil
-        if let d = cleaned.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
-            parsedArray = arr
+        if let d = cleaned.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) {
+            if let arr = obj as? [[String: Any]] {
+                parsedArray = arr
+            } else if let dict = obj as? [String: Any] {
+                // Reject error responses like {"error": []} so overwrite mode never wipes annotations.
+                if dict["error"] != nil {
+                    throw GroundingParseError.invalidJSON
+                }
+                for key in ["annotations", "objects", "detections", "items", "boxes"] {
+                    if let arr = dict[key] as? [[String: Any]] {
+                        parsedArray = arr
+                        break
+                    }
+                }
+                if parsedArray == nil {
+                    throw GroundingParseError.invalidJSON
+                }
+            } else {
+                throw GroundingParseError.invalidJSON
+            }
         } else {
-            // Try balanced bracket slices starting from each '['
+            // Try balanced bracket slices starting from each '[' only when full text is prose + JSON
             var searchIdx = cleaned.startIndex
             while let openIdx = cleaned[searchIdx...].firstIndex(of: "[") {
                 if let closeIdx = cleaned.lastIndex(of: "]"), openIdx < closeIdx {
