@@ -102,6 +102,27 @@ struct LabelMeDocumentDTO: Codable {
     var imageWidth: Int?
 }
 
+// MARK: - Annotation Errors & Outcomes
+
+enum GroundingParseError: LocalizedError {
+    case invalidJSON
+    case noValidBoxes
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidJSON:
+            return "AI 返回内容不是有效的 JSON 检测数组，已保留原有标注"
+        case .noValidBoxes:
+            return "AI 返回的 JSON 中缺少有效的边界框坐标（bbox_2d），已保留原有标注"
+        }
+    }
+}
+
+enum AIGroundingApplyOutcome: Equatable {
+    case applied(Int)
+    case skippedDueToManualEdit
+}
+
 // MARK: - Annotation Manager
 
 @MainActor
@@ -112,6 +133,12 @@ final class AnnotationManager: ObservableObject {
     @Published var activeLabel: String = "object"
     @Published var draftPolygonPoints: [AnnotationPoint] = []
     @Published var rightTab: Int = 0 // 0 = Objects & Classes, 1 = AI Detect & Export
+    @Published var conflictedImageURLs: Set<URL> = []
+    @Published var dirtyAnnotationIds: Set<URL> = []
+    @Published var corruptedJSONURLs: Set<URL> = []
+    @Published var saveErrors: [URL: String] = [:]
+    @Published var lastIOError: String? = nil
+    @Published private(set) var editRevisions: [URL: Int] = [:]
 
     // AI Grounding settings
     @Published var detectClassesInput: String = ""
@@ -120,9 +147,19 @@ final class AnnotationManager: ObservableObject {
     @Published var detectProgressText: String = ""
     @Published var detectProgressFraction: Double = 0
 
+    var onNotifyError: ((String) -> Void)?
+
     private var undoStacks: [URL: [[AnnotationShape]]] = [:]
     private var detectTask: Task<Void, Never>?
     private var detectRunId = UUID()
+
+    func editRevision(for imageURL: URL) -> Int {
+        editRevisions[imageURL] ?? 0
+    }
+
+    private func bumpEditRevision(for imageURL: URL) {
+        editRevisions[imageURL, default: 0] += 1
+    }
 
     func jsonURL(for imageURL: URL) -> URL {
         imageURL.deletingPathExtension().appendingPathExtension("json")
@@ -180,17 +217,59 @@ final class AnnotationManager: ObservableObject {
         stopDetect()
         shapesByImage.removeAll()
         undoStacks.removeAll()
+        conflictedImageURLs.removeAll()
+        dirtyAnnotationIds.removeAll()
+        corruptedJSONURLs.removeAll()
+        saveErrors.removeAll()
+        editRevisions.removeAll()
+        lastIOError = nil
         selectedShapeId = nil
         draftPolygonPoints.removeAll()
+
+        var stemGroups: [String: [URL]] = [:]
+        for item in items {
+            let stem = item.imageURL.deletingPathExtension().lastPathComponent.lowercased()
+            stemGroups[stem, default: []].append(item.imageURL)
+            if item.hasSidecarConflict {
+                conflictedImageURLs.insert(item.imageURL)
+            }
+        }
+        for (_, group) in stemGroups where group.count > 1 {
+            for u in group { conflictedImageURLs.insert(u) }
+        }
 
         let decoder = JSONDecoder()
         for item in items {
             let jURL = jsonURL(for: item.imageURL)
-            guard FileManager.default.fileExists(atPath: jURL.path),
-                  let data = try? Data(contentsOf: jURL),
-                  let doc = try? decoder.decode(LabelMeDocumentDTO.self, from: data) else {
+            guard FileManager.default.fileExists(atPath: jURL.path) else {
                 continue
             }
+            let data: Data
+            do {
+                data = try Data(contentsOf: jURL)
+            } catch {
+                let msg = "读取标注失败（\(jURL.lastPathComponent)）：\(error.localizedDescription)"
+                saveErrors[item.imageURL] = msg
+                lastIOError = msg
+                onNotifyError?("⚠️ \(msg)")
+                continue
+            }
+
+            let doc: LabelMeDocumentDTO
+            do {
+                doc = try decoder.decode(LabelMeDocumentDTO.self, from: data)
+            } catch {
+                corruptedJSONURLs.insert(item.imageURL)
+                let backupName = Self.backupCorruptedFile(at: jURL, data: data)
+                let msg = backupName.map {
+                    "标注文件 \(jURL.lastPathComponent) 已损坏，已备份为 \($0) 并跳过覆盖：\(error.localizedDescription)"
+                } ?? "标注文件 \(jURL.lastPathComponent) 已损坏（备份失败），已跳过覆盖：\(error.localizedDescription)"
+                saveErrors[item.imageURL] = msg
+                lastIOError = msg
+                onNotifyError?("⚠️ \(msg)")
+                continue
+            }
+
             let parsed: [AnnotationShape] = doc.shapes.compactMap { dto in
                 let st: AnnotationShapeType
                 switch (dto.shape_type ?? "").lowercased() {
@@ -225,9 +304,50 @@ final class AnnotationManager: ObservableObject {
         }
     }
 
+    nonisolated static func backupCorruptedFile(at url: URL, data: Data) -> String? {
+        let dir = url.deletingLastPathComponent()
+        let base = url.lastPathComponent
+        if let existing = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for candidate in existing where candidate.lastPathComponent.hasPrefix("\(base).corrupt-") && candidate.pathExtension == "bak" {
+                if let prevData = try? Data(contentsOf: candidate), prevData == data {
+                    return candidate.lastPathComponent
+                }
+            }
+        }
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = df.string(from: Date())
+        let shortId = String(UUID().uuidString.prefix(6))
+        let backupURL = dir.appendingPathComponent("\(base).corrupt-\(stamp)-\(shortId).bak")
+        do {
+            try data.write(to: backupURL, options: .atomic)
+            return backupURL.lastPathComponent
+        } catch {
+            return nil
+        }
+    }
+
     func save(for item: DatasetItem) {
-        let list = shapesByImage[item.imageURL] ?? []
         let jURL = jsonURL(for: item.imageURL)
+        if item.hasSidecarConflict || conflictedImageURLs.contains(item.imageURL) {
+            let msg = "同名图片冲突（\(item.filename) 与同目录其他后缀图片共用 \(jURL.lastPathComponent)），已阻止覆盖保存"
+            dirtyAnnotationIds.insert(item.imageURL)
+            saveErrors[item.imageURL] = msg
+            lastIOError = msg
+            onNotifyError?("⚠️ \(msg)")
+            return
+        }
+
+        let list = shapesByImage[item.imageURL] ?? []
+        if list.isEmpty && corruptedJSONURLs.contains(item.imageURL) {
+            let msg = "原标注文件 \(jURL.lastPathComponent) 已损坏，已阻止空数组覆盖保存"
+            dirtyAnnotationIds.insert(item.imageURL)
+            saveErrors[item.imageURL] = msg
+            lastIOError = msg
+            onNotifyError?("⚠️ \(msg)")
+            return
+        }
+
         let dtos = list.map { s in
             LabelMeShapeDTO(
                 label: s.label,
@@ -249,8 +369,20 @@ final class AnnotationManager: ObservableObject {
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(doc) {
-            try? data.write(to: jURL, options: .atomic)
+        do {
+            let data = try encoder.encode(doc)
+            try data.write(to: jURL, options: .atomic)
+            dirtyAnnotationIds.remove(item.imageURL)
+            saveErrors.removeValue(forKey: item.imageURL)
+            if !list.isEmpty {
+                corruptedJSONURLs.remove(item.imageURL)
+            }
+        } catch {
+            let msg = "保存标注失败（\(item.filename)）：\(error.localizedDescription)"
+            dirtyAnnotationIds.insert(item.imageURL)
+            saveErrors[item.imageURL] = msg
+            lastIOError = msg
+            onNotifyError?("❌ \(msg)")
         }
     }
 
@@ -266,6 +398,7 @@ final class AnnotationManager: ObservableObject {
         guard var stack = undoStacks[item.imageURL], let prev = stack.popLast() else { return }
         undoStacks[item.imageURL] = stack
         shapesByImage[item.imageURL] = prev
+        bumpEditRevision(for: item.imageURL)
         if let sel = selectedShapeId, !prev.contains(where: { $0.id == sel }) {
             selectedShapeId = nil
         }
@@ -277,12 +410,14 @@ final class AnnotationManager: ObservableObject {
         var list = shapesByImage[item.imageURL] ?? []
         list.append(shape)
         shapesByImage[item.imageURL] = list
+        bumpEditRevision(for: item.imageURL)
         selectedShapeId = shape.id
         save(for: item)
     }
 
     func beginInteractiveEdit(for imageURL: URL) {
         pushUndo(for: imageURL)
+        bumpEditRevision(for: imageURL)
     }
 
     func updateShape(_ shape: AnnotationShape, in item: DatasetItem, recordUndo: Bool = false, saveImmediately: Bool = true) {
@@ -291,6 +426,7 @@ final class AnnotationManager: ObservableObject {
               let idx = list.firstIndex(where: { $0.id == shape.id }) else { return }
         list[idx] = shape
         shapesByImage[item.imageURL] = list
+        bumpEditRevision(for: item.imageURL)
         if saveImmediately {
             save(for: item)
         }
@@ -302,6 +438,7 @@ final class AnnotationManager: ObservableObject {
         pushUndo(for: item.imageURL)
         list.remove(at: idx)
         shapesByImage[item.imageURL] = list
+        bumpEditRevision(for: item.imageURL)
         if selectedShapeId == id { selectedShapeId = nil }
         save(for: item)
     }
@@ -321,6 +458,7 @@ final class AnnotationManager: ObservableObject {
         pushUndo(for: item.imageURL)
         list[idx].label = clean
         shapesByImage[item.imageURL] = list
+        bumpEditRevision(for: item.imageURL)
         save(for: item)
     }
 
@@ -438,6 +576,7 @@ final class AnnotationManager: ObservableObject {
             if !parsed.isEmpty {
                 pushUndo(for: item.imageURL)
                 shapesByImage[item.imageURL] = parsed
+                bumpEditRevision(for: item.imageURL)
                 save(for: item)
                 importedImages += 1
             }
@@ -588,6 +727,10 @@ final class AnnotationManager: ObservableObject {
             """
         }
 
+        let initialRevisions = Dictionary(
+            uniqueKeysWithValues: targetItems.map { ($0.imageURL, self.editRevision(for: $0.imageURL)) }
+        )
+
         isRunningDetect = true
         detectProgressFraction = 0
         detectProgressText = "准备检测 0 / \(targetItems.count)…"
@@ -595,6 +738,10 @@ final class AnnotationManager: ObservableObject {
         detectTask = Task {
             var okImages = 0
             var totalBoxes = 0
+            var skippedImages = 0
+            var failImages = 0
+            var lastFailure: String? = nil
+
             for (idx, item) in targetItems.enumerated() {
                 if Task.isCancelled { break }
                 let stillActive = await MainActor.run { self.detectRunId == runId }
@@ -611,22 +758,35 @@ final class AnnotationManager: ObservableObject {
                         apiKey: apiKey,
                         prompt: groundingPrompt
                     )
-                    let boxes = Self.parseGroundingResponse(raw, imageSize: item.pixelSize)
-                    await MainActor.run {
-                        guard self.detectRunId == runId else { return }
-                        self.pushUndo(for: item.imageURL)
-                        var current = overwrite ? [] : (self.shapesByImage[item.imageURL] ?? [])
-                        current.append(contentsOf: boxes)
-                        self.shapesByImage[item.imageURL] = current
-                        self.save(for: item)
+                    let expectedRev = initialRevisions[item.imageURL] ?? 0
+                    let outcome = try await MainActor.run { () -> AIGroundingApplyOutcome in
+                        guard self.detectRunId == runId else { return .skippedDueToManualEdit }
+                        return try self.applyAIGroundingResult(
+                            raw,
+                            to: item,
+                            expectedRevision: expectedRev,
+                            overwrite: overwrite
+                        )
+                    }
+                    switch outcome {
+                    case .applied(let count):
                         okImages += 1
-                        totalBoxes += boxes.count
+                        totalBoxes += count
+                    case .skippedDueToManualEdit:
+                        if await MainActor.run(body: { self.detectRunId == runId }) {
+                            skippedImages += 1
+                            await MainActor.run {
+                                store.toast("⚠️ \(item.filename)：已检测到手工修改，跳过 AI 覆盖")
+                            }
+                        }
                     }
                 } catch is CancellationError {
                     break
                 } catch let urlErr as URLError where urlErr.code == .cancelled {
                     break
                 } catch {
+                    failImages += 1
+                    lastFailure = error.localizedDescription
                     await MainActor.run {
                         guard self.detectRunId == runId else { return }
                         store.toast("AI 检测失败（\(item.filename)）：\(error.localizedDescription)")
@@ -637,7 +797,14 @@ final class AnnotationManager: ObservableObject {
                 guard self.detectRunId == runId else { return }
                 self.isRunningDetect = false
                 self.detectProgressFraction = 1.0
-                self.detectProgressText = "完成：\(okImages) 张图，共检出 \(totalBoxes) 个目标"
+                var parts = ["完成：成功 \(okImages) 张（检出 \(totalBoxes) 个目标）"]
+                if skippedImages > 0 { parts.append("跳过手改 \(skippedImages) 张") }
+                if failImages > 0 { parts.append("失败 \(failImages) 张") }
+                if okImages == 0, let err = lastFailure {
+                    self.detectProgressText = "检测失败：\(err)"
+                } else {
+                    self.detectProgressText = parts.joined(separator: "，")
+                }
                 if okImages > 0 {
                     store.toast("✨ AI 自动画框完成：检出 \(totalBoxes) 个目标")
                 }
@@ -645,7 +812,26 @@ final class AnnotationManager: ObservableObject {
         }
     }
 
-    nonisolated static func parseGroundingResponse(_ raw: String, imageSize: CGSize) -> [AnnotationShape] {
+    func applyAIGroundingResult(
+        _ rawResponse: String,
+        to item: DatasetItem,
+        expectedRevision: Int,
+        overwrite: Bool
+    ) throws -> AIGroundingApplyOutcome {
+        let boxes = try Self.parseGroundingResponse(rawResponse, imageSize: item.pixelSize)
+        guard editRevision(for: item.imageURL) == expectedRevision else {
+            return .skippedDueToManualEdit
+        }
+        pushUndo(for: item.imageURL)
+        var current = overwrite ? [] : (shapesByImage[item.imageURL] ?? [])
+        current.append(contentsOf: boxes)
+        shapesByImage[item.imageURL] = current
+        bumpEditRevision(for: item.imageURL)
+        save(for: item)
+        return .applied(boxes.count)
+    }
+
+    nonisolated static func parseGroundingResponse(_ raw: String, imageSize: CGSize) throws -> [AnnotationShape] {
         let W = max(1.0, Double(imageSize.width))
         let H = max(1.0, Double(imageSize.height))
 
@@ -679,7 +865,9 @@ final class AnnotationManager: ObservableObject {
                 searchIdx = cleaned.index(after: openIdx)
             }
         }
-        guard let arr = parsedArray else { return [] }
+        guard let arr = parsedArray else {
+            throw GroundingParseError.invalidJSON
+        }
 
         var results: [AnnotationShape] = []
         for obj in arr {
@@ -711,6 +899,9 @@ final class AnnotationManager: ObservableObject {
                 shapeType: .rectangle,
                 points: [AnnotationPoint(x: minX, y: minY), AnnotationPoint(x: maxX, y: maxY)]
             ))
+        }
+        if !arr.isEmpty && results.isEmpty {
+            throw GroundingParseError.noValidBoxes
         }
         return results
     }

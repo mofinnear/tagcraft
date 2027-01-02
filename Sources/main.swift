@@ -5,7 +5,7 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-let TAGCRAFT_VERSION = "1.1.0"
+let TAGCRAFT_VERSION = "1.1.1"
 
 let DATASET_IMAGE_EXTS: Set<String> = [
     "png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "tiff", "tif", "gif", "avif", "jxl"
@@ -93,6 +93,8 @@ struct TL {
                 "ai_run_batch": "Batch Caption",
                 "ai_stop": "Stop",
                 "saved": "Saved",
+                "mode_caption": "Caption",
+                "mode_annotate": "Annotate",
                 "images_count": "%d images · %d selected",
                 "no_folder": "No dataset loaded",
             ],
@@ -147,6 +149,8 @@ struct TL {
                 "ai_run_batch": "批量 AI 打标",
                 "ai_stop": "停止",
                 "saved": "已实时保存",
+                "mode_caption": "打标",
+                "mode_annotate": "标注",
                 "images_count": "共 %d 张 · 已选 %d 张",
                 "no_folder": "尚未打开数据集",
             ],
@@ -201,6 +205,8 @@ struct TL {
                 "ai_run_batch": "批次 AI 打標",
                 "ai_stop": "停止",
                 "saved": "已即時儲存",
+                "mode_caption": "打標",
+                "mode_annotate": "標註",
                 "images_count": "共 %d 張 · 已選 %d 張",
                 "no_folder": "尚未開啟資料集",
             ],
@@ -255,6 +261,8 @@ struct TL {
                 "ai_run_batch": "一括 AI 生成",
                 "ai_stop": "停止",
                 "saved": "保存済",
+                "mode_caption": "タグ付け",
+                "mode_annotate": "アノテーション",
                 "images_count": "%d 枚 · %d 枚選択",
                 "no_folder": "フォルダ未選択",
             ],
@@ -309,6 +317,8 @@ struct TL {
                 "ai_run_batch": "일괄 AI 태깅",
                 "ai_stop": "중지",
                 "saved": "저장됨",
+                "mode_caption": "태깅",
+                "mode_annotate": "어노테이션",
                 "images_count": "%d개 · %d개 선택",
                 "no_folder": "데이터셋 없음",
             ],
@@ -325,6 +335,8 @@ struct DatasetItem: Identifiable {
     let captionURL: URL
     var caption: String
     var pixelSize: CGSize
+    var hasSidecarConflict: Bool = false
+    var editRevision: Int = 0
 
     var filename: String { imageURL.lastPathComponent }
 
@@ -430,6 +442,11 @@ final class TagCraftStore: ObservableObject {
     @Published var statusToast: String?
     @Published var currentPreviewImage: NSImage?
     @Published var thumbnails: [URL: NSImage] = [:]
+    @Published var conflictedImageURLs: Set<URL> = []
+    @Published var dirtyCaptionIds: Set<URL> = []
+    @Published var captionSaveErrors: [URL: String] = [:]
+    @Published var unreadableCaptionURLs: Set<URL> = []
+    @Published var conflictBannerMessage: String? = nil
 
     // AI Auto-Caption settings (persisted)
     @Published var aiProvider: AIProviderPreset {
@@ -492,6 +509,10 @@ final class TagCraftStore: ObservableObject {
         let style = CaptionStylePreset(rawValue: UserDefaults.standard.string(forKey: "tagcraft.aiStyle") ?? "") ?? .danbooru
         self.aiStyle = style
         self.aiPrompt = UserDefaults.standard.string(forKey: "tagcraft.aiPrompt") ?? style.defaultPrompt
+
+        self.annotator.onNotifyError = { [weak self] msg in
+            self?.toast(msg)
+        }
     }
 
     // MARK: - Folder Loading
@@ -522,15 +543,24 @@ final class TagCraftStore: ObservableObject {
         selectedIds.removeAll()
         filterTag = nil
         undoSnapshot = nil
+        conflictedImageURLs.removeAll()
+        dirtyCaptionIds.removeAll()
+        captionSaveErrors.removeAll()
+        unreadableCaptionURLs.removeAll()
+        conflictBannerMessage = nil
 
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
             items = []
             currentId = nil
             currentPreviewImage = nil
+            toast("❌ 无法读取数据集目录：\(error.localizedDescription)")
             return
         }
 
@@ -542,12 +572,47 @@ final class TagCraftStore: ObservableObject {
             }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
 
+        var stemGroups: [String: [URL]] = [:]
+        for imgURL in imageURLs {
+            let stem = imgURL.deletingPathExtension().lastPathComponent.lowercased()
+            stemGroups[stem, default: []].append(imgURL)
+        }
+        var conflicts = Set<URL>()
+        var conflictNames: [String] = []
+        for (_, group) in stemGroups where group.count > 1 {
+            for u in group { conflicts.insert(u) }
+            conflictNames.append(group.map(\.lastPathComponent).joined(separator: " / "))
+        }
+        self.conflictedImageURLs = conflicts
+
         var loaded: [DatasetItem] = []
+        var readWarnings: [String] = []
         for imgURL in imageURLs {
             let txtURL = imgURL.deletingPathExtension().appendingPathExtension("txt")
-            let caption = (try? String(contentsOf: txtURL, encoding: .utf8)) ?? ""
+            var caption = ""
+            if FileManager.default.fileExists(atPath: txtURL.path) {
+                do {
+                    caption = try String(contentsOf: txtURL, encoding: .utf8)
+                } catch {
+                    unreadableCaptionURLs.insert(imgURL)
+                    if let rawData = try? Data(contentsOf: txtURL) {
+                        _ = AnnotationManager.backupCorruptedFile(at: txtURL, data: rawData)
+                    }
+                    let msg = "读取 \(txtURL.lastPathComponent) 失败：\(error.localizedDescription)"
+                    captionSaveErrors[imgURL] = msg
+                    readWarnings.append(msg)
+                }
+            }
             let sz = Self.fastImageSize(url: imgURL)
-            loaded.append(DatasetItem(id: imgURL, imageURL: imgURL, captionURL: txtURL, caption: caption, pixelSize: sz))
+            loaded.append(DatasetItem(
+                id: imgURL,
+                imageURL: imgURL,
+                captionURL: txtURL,
+                caption: caption,
+                pixelSize: sz,
+                hasSidecarConflict: conflicts.contains(imgURL),
+                editRevision: 0
+            ))
         }
 
         self.items = loaded
@@ -558,6 +623,14 @@ final class TagCraftStore: ObservableObject {
             loadPreviewImage(for: first)
         } else {
             self.currentPreviewImage = nil
+        }
+
+        if !conflictNames.isEmpty {
+            let summary = "检测到同名不同后缀图片冲突（\(conflictNames.prefix(3).joined(separator: "；"))），已阻止共用 .txt/.json 覆盖保存"
+            self.conflictBannerMessage = summary
+            self.toast("⚠️ \(summary)")
+        } else if !readWarnings.isEmpty {
+            self.toast("⚠️ \(readWarnings[0])")
         }
 
         // Prefetch thumbnails in bounded background batches
@@ -705,6 +778,8 @@ final class TagCraftStore: ObservableObject {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         if items[idx].caption == newCaption { return }
         items[idx].caption = newCaption
+        items[idx].editRevision += 1
+        dirtyCaptionIds.insert(id)
         let item = items[idx]
 
         saveWorkItems[id]?.cancel()
@@ -733,7 +808,32 @@ final class TagCraftStore: ObservableObject {
     }
 
     private func writeCaption(_ item: DatasetItem) {
-        try? item.caption.write(to: item.captionURL, atomically: true, encoding: .utf8)
+        if item.hasSidecarConflict || conflictedImageURLs.contains(item.imageURL) {
+            dirtyCaptionIds.insert(item.id)
+            let msg = "冲突保护：\(item.filename) 与同目录其他后缀图片共用 \(item.captionURL.lastPathComponent)，已阻止覆盖保存"
+            captionSaveErrors[item.id] = msg
+            toast("⚠️ \(msg)")
+            return
+        }
+        if item.caption.isEmpty && unreadableCaptionURLs.contains(item.id) {
+            dirtyCaptionIds.insert(item.id)
+            let msg = "原标签文件 \(item.captionURL.lastPathComponent) 读取异常，已阻止空文本覆盖"
+            captionSaveErrors[item.id] = msg
+            toast("⚠️ \(msg)")
+            return
+        }
+        do {
+            try item.caption.write(to: item.captionURL, atomically: true, encoding: .utf8)
+            dirtyCaptionIds.remove(item.id)
+            captionSaveErrors.removeValue(forKey: item.id)
+            if !item.caption.isEmpty {
+                unreadableCaptionURLs.remove(item.id)
+            }
+        } catch {
+            dirtyCaptionIds.insert(item.id)
+            captionSaveErrors[item.id] = error.localizedDescription
+            toast("❌ 保存标签失败（\(item.filename)）：\(error.localizedDescription)")
+        }
     }
 
     func addTagToCurrent(_ rawTag: String) {
@@ -933,18 +1033,34 @@ final class TagCraftStore: ObservableObject {
 
     private func runAI(on ids: [URL]) {
         guard !isRunningAI else { return }
-        guard let endpointURL = URL(string: aiEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            toast("无效的 API 接口地址")
+        let trimmedEndpoint = aiEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let endpointURL = URL(string: trimmedEndpoint),
+              let scheme = endpointURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              endpointURL.host != nil else {
+            toast("无效的 API 接口地址，请检查是否以 http:// 或 https:// 开头")
             return
         }
+        let model = aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else {
+            toast("请先在「模型连接」中填写视觉模型名称")
+            return
+        }
+
         captureUndo(for: ids)
+        var initialRevisions: [URL: Int] = [:]
+        for id in ids {
+            if let item = items.first(where: { $0.id == id }) {
+                initialRevisions[id] = item.editRevision
+            }
+        }
+
         let runId = UUID()
         aiRunId = runId
         isRunningAI = true
         aiProgressFraction = 0
         aiProgressText = "准备打标 0 / \(ids.count)…"
 
-        let model = aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let apiKey = aiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let prompt = aiPrompt
         let writeMode = aiWriteMode
@@ -952,7 +1068,9 @@ final class TagCraftStore: ObservableObject {
 
         aiTask = Task {
             var okCount = 0
+            var skippedCount = 0
             var failCount = 0
+            var lastFailure: String? = nil
             for (i, id) in ids.enumerated() {
                 if Task.isCancelled { break }
                 let stillActive = await MainActor.run { self.aiRunId == runId }
@@ -963,22 +1081,22 @@ final class TagCraftStore: ObservableObject {
                 }
                 do {
                     let result = try await Self.requestVisionCaption(imageURL: id, endpoint: endpointURL, model: model, apiKey: apiKey, prompt: prompt)
+                    let expectedRev = initialRevisions[id] ?? 0
                     await MainActor.run {
                         guard self.aiRunId == runId else { return }
-                        guard let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
-                        var finalText = result.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !prefix.isEmpty && !finalText.lowercased().hasPrefix(prefix.lowercased()) {
-                            finalText = "\(prefix), \(finalText)"
+                        let applied = self.applyAICaptionResult(
+                            result,
+                            to: id,
+                            expectedRevision: expectedRev,
+                            writeMode: writeMode,
+                            prefix: prefix
+                        )
+                        if applied {
+                            okCount += 1
+                        } else {
+                            skippedCount += 1
+                            self.toast("⚠️ \(id.lastPathComponent)：已检测到手工修改，跳过 AI 覆盖")
                         }
-                        switch writeMode {
-                        case .overwrite, .onlyUntagged:
-                            self.updateCaption(for: id, newCaption: finalText, immediate: true)
-                        case .append:
-                            let cur = self.items[idx].caption.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let combined = cur.isEmpty ? finalText : "\(cur), \(finalText)"
-                            self.updateCaption(for: id, newCaption: combined, immediate: true)
-                        }
-                        okCount += 1
                     }
                 } catch is CancellationError {
                     break
@@ -986,6 +1104,7 @@ final class TagCraftStore: ObservableObject {
                     break
                 } catch {
                     failCount += 1
+                    lastFailure = error.localizedDescription
                     await MainActor.run {
                         guard self.aiRunId == runId else { return }
                         self.toast("AI 打标失败（\(id.lastPathComponent)）：\(error.localizedDescription)")
@@ -996,12 +1115,48 @@ final class TagCraftStore: ObservableObject {
                 guard self.aiRunId == runId else { return }
                 self.isRunningAI = false
                 self.aiProgressFraction = 1.0
-                self.aiProgressText = "完成：成功 \(okCount) 张" + (failCount > 0 ? "，失败 \(failCount) 张" : "")
+                var parts = ["完成：成功 \(okCount) 张"]
+                if skippedCount > 0 { parts.append("跳过手改 \(skippedCount) 张") }
+                if failCount > 0 { parts.append("失败 \(failCount) 张") }
+                if okCount == 0, let err = lastFailure {
+                    self.aiProgressText = "失败：\(err)"
+                } else {
+                    self.aiProgressText = parts.joined(separator: "，")
+                }
                 if okCount > 0 {
                     self.toast("✨ AI 打标完成：成功 \(okCount) 张")
                 }
             }
         }
+    }
+
+    @discardableResult
+    func applyAICaptionResult(
+        _ result: String,
+        to id: URL,
+        expectedRevision: Int,
+        writeMode: AIWriteMode,
+        prefix: String
+    ) -> Bool {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return false }
+        guard items[idx].editRevision == expectedRevision else {
+            undoSnapshot?.removeValue(forKey: id)
+            if undoSnapshot?.isEmpty == true { undoSnapshot = nil }
+            return false
+        }
+        var finalText = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prefix.isEmpty && !finalText.lowercased().hasPrefix(prefix.lowercased()) {
+            finalText = "\(prefix), \(finalText)"
+        }
+        switch writeMode {
+        case .overwrite, .onlyUntagged:
+            updateCaption(for: id, newCaption: finalText, immediate: true)
+        case .append:
+            let cur = items[idx].caption.trimmingCharacters(in: .whitespacesAndNewlines)
+            let combined = cur.isEmpty ? finalText : "\(cur), \(finalText)"
+            updateCaption(for: id, newCaption: combined, immediate: true)
+        }
+        return true
     }
 
     nonisolated static func requestVisionCaption(
@@ -1011,15 +1166,22 @@ final class TagCraftStore: ObservableObject {
         apiKey: String,
         prompt: String
     ) async throws -> String {
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedModel.isEmpty else {
+            throw NSError(domain: "TagCraft", code: 10, userInfo: [NSLocalizedDescriptionKey: "模型名称不能为空，请在模型连接设置中填写模型名"])
+        }
+        guard let scheme = endpoint.scheme?.lowercased(), (scheme == "http" || scheme == "https"), endpoint.host != nil else {
+            throw NSError(domain: "TagCraft", code: 11, userInfo: [NSLocalizedDescriptionKey: "API 接口地址无效，请检查是否包含 http:// 或 https://"])
+        }
         guard let thumb = makeThumbnail(url: imageURL, maxSide: 512),
               let tiff = thumb.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff),
               let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else {
-            throw NSError(domain: "TagCraft", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot encode image"])
+            throw NSError(domain: "TagCraft", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法读取或编码图片「\(imageURL.lastPathComponent)」"])
         }
         let b64 = jpeg.base64EncodedString()
         let payload: [String: Any] = [
-            "model": model,
+            "model": trimmedModel,
             "temperature": 0.2,
             "max_tokens": 300,
             "messages": [
@@ -1041,18 +1203,59 @@ final class TagCraftStore: ObservableObject {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await URLSession.shared.data(for: req)
+        } catch let urlErr as URLError {
+            if urlErr.code == .cancelled { throw urlErr }
+            let friendly: String
+            switch urlErr.code {
+            case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet:
+                let hostLabel = endpoint.host ?? endpoint.absoluteString
+                friendly = "无法连接到 AI 服务（\(hostLabel)），请确认 Ollama / MLX / 推理服务已启动且地址正确"
+            case .timedOut:
+                friendly = "AI 服务请求超时（90s），请检查模型是否正在加载或尝试更换更轻量的模型"
+            default:
+                friendly = "网络请求失败：\(urlErr.localizedDescription)"
+            }
+            throw NSError(domain: "TagCraft", code: urlErr.errorCode, userInfo: [NSLocalizedDescriptionKey: friendly])
+        }
+
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw NSError(domain: "TagCraft", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode): \(body.prefix(120))"])
+            let body = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = body.isEmpty ? "" : "：\(body.prefix(120))"
+            let friendly: String
+            switch http.statusCode {
+            case 401, 403:
+                friendly = "鉴权失败（HTTP \(http.statusCode)），请检查 API Key 是否正确或有效\(snippet)"
+            case 404:
+                friendly = "接口路径或模型「\(trimmedModel)」不存在（HTTP 404），请检查接口地址与模型名"
+            case 429:
+                friendly = "请求过于频繁或配额不足（HTTP 429），请稍后重试"
+            case 500...599:
+                friendly = "AI 服务端内部错误（HTTP \(http.statusCode)）\(snippet)"
+            default:
+                friendly = "AI 请求返回错误（HTTP \(http.statusCode)）\(snippet)"
+            }
+            throw NSError(domain: "TagCraft", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: friendly])
         }
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
-              let msg = choices.first?["message"] as? [String: Any],
-              let content = msg["content"] as? String else {
-            throw NSError(domain: "TagCraft", code: 2, userInfo: [NSLocalizedDescriptionKey: "Unexpected API response format"])
+              let msg = choices.first?["message"] as? [String: Any] else {
+            throw NSError(domain: "TagCraft", code: 2, userInfo: [NSLocalizedDescriptionKey: "AI 返回格式不兼容（缺少 choices[0].message），请确认使用的是 OpenAI Chat Completions 兼容接口"])
         }
-        return content
+        if let content = msg["content"] as? String {
+            return content
+        }
+        if let blocks = msg["content"] as? [[String: Any]] {
+            let textParts = blocks.compactMap { $0["text"] as? String }
+            if !textParts.isEmpty {
+                return textParts.joined(separator: "\n")
+            }
+        }
+        throw NSError(domain: "TagCraft", code: 2, userInfo: [NSLocalizedDescriptionKey: "AI 返回内容为空或不包含文本字段（message.content）"])
     }
 
     func toast(_ msg: String) {
@@ -1135,6 +1338,31 @@ struct TagCraftRootView: View {
             VStack(spacing: 0) {
                 topBar
                 Rectangle().fill(strokeSubtle).frame(height: 1)
+
+                if let banner = store.conflictBannerMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.orange)
+                        Text(banner)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.white.opacity(0.9))
+                            .lineLimit(2)
+                        Spacer()
+                        Button {
+                            store.conflictBannerMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white.opacity(0.6))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 7)
+                    .background(Color.orange.opacity(0.16))
+                    Rectangle().fill(Color.orange.opacity(0.3)).frame(height: 1)
+                }
 
                 if store.folderURL == nil {
                     emptyDropZone
@@ -1344,10 +1572,10 @@ struct TagCraftRootView: View {
 
             if store.folderURL != nil {
                 HStack(spacing: 3) {
-                    modePill("打标", icon: "tag.fill", active: store.workspaceMode == .caption) {
+                    modePill(L.t("mode_caption"), icon: "tag.fill", active: store.workspaceMode == .caption) {
                         store.workspaceMode = .caption
                     }
-                    modePill("标注", icon: "rectangle.dashed", active: store.workspaceMode == .annotate) {
+                    modePill(L.t("mode_annotate"), icon: "rectangle.dashed", active: store.workspaceMode == .annotate) {
                         store.workspaceMode = .annotate
                     }
                 }
@@ -1632,6 +1860,12 @@ struct TagCraftRootView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                             .monospacedDigit()
                     }
+                    if item.hasSidecarConflict {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                            .foregroundColor(.orange)
+                            .help("同名不同扩展名图片冲突，已阻止覆盖共用 .txt/.json")
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -1835,11 +2069,28 @@ struct TagCraftRootView: View {
 
                         Spacer()
 
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.green.opacity(0.85)).frame(width: 6, height: 6)
-                            Text(L.t("saved"))
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.48))
+                        if let err = store.captionSaveErrors[item.id] {
+                            HStack(spacing: 5) {
+                                Circle().fill(Color.red.opacity(0.9)).frame(width: 6, height: 6)
+                                Text(item.hasSidecarConflict ? "同名冲突未保存" : "保存失败")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.orange)
+                            }
+                            .help(err)
+                        } else if store.dirtyCaptionIds.contains(item.id) {
+                            HStack(spacing: 5) {
+                                Circle().fill(Color.orange.opacity(0.9)).frame(width: 6, height: 6)
+                                Text("未保存…")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.orange.opacity(0.85))
+                            }
+                        } else {
+                            HStack(spacing: 5) {
+                                Circle().fill(Color.green.opacity(0.85)).frame(width: 6, height: 6)
+                                Text(L.t("saved"))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.white.opacity(0.48))
+                            }
                         }
                     }
 
@@ -2375,6 +2626,32 @@ struct TagCraftApp: App {
 
 @main
 enum TagCraftEntry {
+    @inline(__always)
+    private static func requireCheck(_ cond: @autoclosure () -> Bool, _ msg: String) {
+        if !cond() {
+            fputs("SELF-TEST FAIL: \(msg)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func writeTestPNG(to url: URL) throws {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 256,
+            pixelsHigh: 256,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let pngData = rep.representation(using: .png, properties: [:]) else {
+            throw NSError(domain: "TagCraftSelfTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create PNG data"])
+        }
+        try pngData.write(to: url)
+    }
+
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
         if args.contains("--version") || args.contains("-v") {
@@ -2383,33 +2660,46 @@ enum TagCraftEntry {
         }
         if args.contains("--self-test") {
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("tagcraft-selftest-\(UUID().uuidString)")
-            try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            } catch {
+                fputs("SELF-TEST FAIL: cannot create temp dir: \(error)\n", stderr)
+                exit(1)
+            }
             defer { try? FileManager.default.removeItem(at: tmp) }
 
-            for name in ["01_shiba.png", "02_cat.png"] {
-                let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-                try! rep.representation(using: .png, properties: [:])!.write(to: tmp.appendingPathComponent(name))
+            do {
+                for name in ["01_shiba.png", "02_cat.png"] {
+                    try writeTestPNG(to: tmp.appendingPathComponent(name))
+                }
+                try "1girl, smile, smile, outdoors".write(to: tmp.appendingPathComponent("01_shiba.txt"), atomically: true, encoding: .utf8)
+            } catch {
+                fputs("SELF-TEST FAIL: fixture setup error: \(error)\n", stderr)
+                exit(1)
             }
-            try! "1girl, smile, smile, outdoors".write(to: tmp.appendingPathComponent("01_shiba.txt"), atomically: true, encoding: .utf8)
 
             MainActor.assumeIsolated {
                 let s = TagCraftStore()
                 s.loadFolder(tmp)
-                assert(s.items.count == 2)
-                assert(s.items[0].tags.count == 4)
+                requireCheck(s.items.count == 2, "expected 2 loaded images")
+                requireCheck(s.items[0].tags.count == 4, "expected 4 tags on 01_shiba")
                 s.batchScope = .filtered
                 s.batchDeduplicate()
-                assert(s.items[0].tags == ["1girl", "smile", "outdoors"])
+                requireCheck(s.items[0].tags == ["1girl", "smile", "outdoors"], "batchDeduplicate failed")
                 s.batchPrepend("sks_style")
-                assert(s.items[0].tags.first == "sks_style" && s.items[1].tags.first == "sks_style")
+                requireCheck(s.items[0].tags.first == "sks_style" && s.items[1].tags.first == "sks_style", "batchPrepend failed")
                 s.findInput = "outdoors"
                 s.replaceInput = "sunlight"
                 s.batchFindReplace()
-                assert(s.items[0].tags.contains("sunlight"))
+                requireCheck(s.items[0].tags.contains("sunlight"), "batchFindReplace failed")
                 s.undoLastBatch()
-                assert(s.items[0].tags.contains("outdoors"))
-                let diskTxt = try! String(contentsOf: tmp.appendingPathComponent("01_shiba.txt"), encoding: .utf8)
-                assert(diskTxt == s.items[0].caption)
+                requireCheck(s.items[0].tags.contains("outdoors"), "undoLastBatch failed")
+                do {
+                    let diskTxt = try String(contentsOf: tmp.appendingPathComponent("01_shiba.txt"), encoding: .utf8)
+                    requireCheck(diskTxt == s.items[0].caption, "disk txt mismatch")
+                } catch {
+                    requireCheck(false, "cannot read 01_shiba.txt: \(error)")
+                }
 
                 // Annotation Engine self-test: LabelMe .json, YOLO export/import, COCO export, AI Grounding parser
                 let box = AnnotationShape(
@@ -2424,28 +2714,142 @@ enum TagCraftEntry {
                 )
                 s.annotator.addShape(box, to: s.items[0])
                 s.annotator.addShape(poly, to: s.items[0])
-                assert(FileManager.default.fileExists(atPath: tmp.appendingPathComponent("01_shiba.json").path))
+                let shibaJsonURL = tmp.appendingPathComponent("01_shiba.json")
+                requireCheck(FileManager.default.fileExists(atPath: shibaJsonURL.path), "01_shiba.json not written")
 
                 let yoloOut = tmp.appendingPathComponent("yolo_out")
-                let yRes = try! s.annotator.exportYOLO(items: s.items, to: yoloOut)
-                assert(yRes.files == 1 && yRes.classes == 2)
-                let cocoURL = tmp.appendingPathComponent("coco.json")
-                let cRes = try! s.annotator.exportCOCO(items: s.items, to: cocoURL)
-                assert(cRes.images == 2 && cRes.annotations == 2)
+                do {
+                    let yRes = try s.annotator.exportYOLO(items: s.items, to: yoloOut)
+                    requireCheck(yRes.files == 1 && yRes.classes == 2, "exportYOLO counts mismatch")
+                    let cocoURL = tmp.appendingPathComponent("coco.json")
+                    let cRes = try s.annotator.exportCOCO(items: s.items, to: cocoURL)
+                    requireCheck(cRes.images == 2 && cRes.annotations == 2, "exportCOCO counts mismatch")
 
-                let parsedGrounding = AnnotationManager.parseGroundingResponse(
-                    "```json\n[{\"label\":\"dog\",\"bbox_2d\":[100,200,800,900]}]\n```",
-                    imageSize: CGSize(width: 1000, height: 500)
-                )
-                assert(parsedGrounding.count == 1 && parsedGrounding[0].label == "dog")
-                assert(abs(parsedGrounding[0].points[0].x - 100) < 0.1 && abs(parsedGrounding[0].points[1].y - 450) < 0.1)
+                    let parsedGrounding = try AnnotationManager.parseGroundingResponse(
+                        "```json\n[{\"label\":\"dog\",\"bbox_2d\":[100,200,800,900]}]\n```",
+                        imageSize: CGSize(width: 1000, height: 500)
+                    )
+                    requireCheck(parsedGrounding.count == 1 && parsedGrounding[0].label == "dog", "parseGroundingResponse label mismatch")
+                    requireCheck(abs(parsedGrounding[0].points[0].x - 100) < 0.1 && abs(parsedGrounding[0].points[1].y - 450) < 0.1, "parseGroundingResponse coords mismatch")
 
-                // Reload verify
-                let s2 = TagCraftStore()
-                s2.loadFolder(tmp)
-                assert(s2.annotator.shapeCount(for: s2.items[0].imageURL) == 2)
+                    // P0-1: AI parse failure must throw & never wipe existing annotations even in overwrite mode
+                    var threwOnBadJSON = false
+                    do {
+                        _ = try AnnotationManager.parseGroundingResponse("not-valid-json", imageSize: CGSize(width: 256, height: 256))
+                    } catch {
+                        threwOnBadJSON = true
+                    }
+                    requireCheck(threwOnBadJSON, "parseGroundingResponse must throw on invalid JSON")
 
-                print("SELF-TEST PASS: images=\(s.items.count), tags0=\(s.items[0].tags), shapes0=\(s2.annotator.shapeCount(for: s2.items[0].imageURL)), yolo=\(yRes.files), coco=\(cRes.annotations)")
+                    var threwOnMissingBbox = false
+                    do {
+                        _ = try AnnotationManager.parseGroundingResponse("[{\"label\":\"dog\"}]", imageSize: CGSize(width: 256, height: 256))
+                    } catch {
+                        threwOnMissingBbox = true
+                    }
+                    requireCheck(threwOnMissingBbox, "parseGroundingResponse must throw when no valid bbox_2d exists")
+
+                    let jsonBeforeBadAI = try Data(contentsOf: shibaJsonURL)
+                    var threwOnApplyBadAI = false
+                    do {
+                        _ = try s.annotator.applyAIGroundingResult(
+                            "{\"error\":\"malformed\"}",
+                            to: s.items[0],
+                            expectedRevision: s.annotator.editRevision(for: s.items[0].imageURL),
+                            overwrite: true
+                        )
+                    } catch {
+                        threwOnApplyBadAI = true
+                    }
+                    requireCheck(threwOnApplyBadAI, "applyAIGroundingResult must throw on malformed AI output")
+                    requireCheck(s.annotator.shapeCount(for: s.items[0].imageURL) == 2, "existing shapes cleared on AI parse failure")
+                    let jsonAfterBadAI = try Data(contentsOf: shibaJsonURL)
+                    requireCheck(jsonBeforeBadAI == jsonAfterBadAI, "01_shiba.json modified on AI parse failure")
+
+                    // P1-1: editRevision protection against async AI overwrite after manual edit
+                    let capRevBefore = s.items[0].editRevision
+                    s.addTagToCurrent("manual_tag")
+                    requireCheck(s.items[0].editRevision > capRevBefore, "editRevision did not increment on manual caption edit")
+                    let capApplied = s.applyAICaptionResult("ai_overwrite", to: s.items[0].id, expectedRevision: capRevBefore, writeMode: .overwrite, prefix: "")
+                    requireCheck(!capApplied && s.items[0].tags.contains("manual_tag"), "stale AI caption overwrote manual edit")
+
+                    let annRevBefore = s.annotator.editRevision(for: s.items[0].imageURL)
+                    let manualBox = AnnotationShape(label: "manual_box", shapeType: .rectangle, points: [AnnotationPoint(x: 10, y: 10), AnnotationPoint(x: 50, y: 50)])
+                    s.annotator.addShape(manualBox, to: s.items[0])
+                    requireCheck(s.annotator.editRevision(for: s.items[0].imageURL) > annRevBefore, "annotation editRevision did not increment")
+                    let annOutcome = try s.annotator.applyAIGroundingResult(
+                        "[{\"label\":\"ai_box\",\"bbox_2d\":[100,100,500,500]}]",
+                        to: s.items[0],
+                        expectedRevision: annRevBefore,
+                        overwrite: true
+                    )
+                    requireCheck(annOutcome == .skippedDueToManualEdit && s.annotator.shapeCount(for: s.items[0].imageURL) == 3, "stale AI grounding overwrote manual shape")
+
+                    // Reload verify
+                    let s2 = TagCraftStore()
+                    s2.loadFolder(tmp)
+                    requireCheck(s2.annotator.shapeCount(for: s2.items[0].imageURL) == 3, "reloaded shape count mismatch")
+
+                    // P0-2 & P1-1: Same-stem different-extension conflict & corrupted JSON backup
+                    let conflictDir = tmp.appendingPathComponent("conflict_case")
+                    try FileManager.default.createDirectory(at: conflictDir, withIntermediateDirectories: true)
+                    try writeTestPNG(to: conflictDir.appendingPathComponent("cat.png"))
+                    try writeTestPNG(to: conflictDir.appendingPathComponent("cat.jpg"))
+                    try writeTestPNG(to: conflictDir.appendingPathComponent("dog.png"))
+                    let catTxtURL = conflictDir.appendingPathComponent("cat.txt")
+                    let catJsonURL = conflictDir.appendingPathComponent("cat.json")
+                    try "existing_cat_caption".write(to: catTxtURL, atomically: true, encoding: .utf8)
+                    let validCatJson = """
+                    {"version":"2.3.0","shapes":[{"label":"cat","shape_type":"rectangle","points":[[10,10],[100,100]]}],"imagePath":"cat.png","imageHeight":256,"imageWidth":256}
+                    """
+                    try validCatJson.write(to: catJsonURL, atomically: true, encoding: .utf8)
+                    let brokenJsonURL = conflictDir.appendingPathComponent("dog.json")
+                    try "{corrupt json!!!".write(to: brokenJsonURL, atomically: true, encoding: .utf8)
+
+                    let s3 = TagCraftStore()
+                    s3.loadFolder(conflictDir)
+                    requireCheck(s3.items.count == 3, "conflictDir expected 3 images")
+                    guard let catPng = s3.items.first(where: { $0.filename == "cat.png" }),
+                          let catJpg = s3.items.first(where: { $0.filename == "cat.jpg" }),
+                          let dogPng = s3.items.first(where: { $0.filename == "dog.png" }) else {
+                        requireCheck(false, "missing expected test items in conflictDir")
+                        return
+                    }
+                    requireCheck(catPng.hasSidecarConflict && catJpg.hasSidecarConflict, "cat.png/cat.jpg should be flagged as sidecar conflict")
+                    requireCheck(!dogPng.hasSidecarConflict, "dog.png should not be flagged as sidecar conflict")
+
+                    // Verify corrupted dog.json was backed up and not overwritten
+                    let dirEntries = try FileManager.default.contentsOfDirectory(at: conflictDir, includingPropertiesForKeys: nil)
+                    let bakFiles = dirEntries.filter { $0.lastPathComponent.hasPrefix("dog.json.corrupt-") && $0.pathExtension == "bak" }
+                    requireCheck(bakFiles.count == 1, "corrupted dog.json backup not created")
+                    let brokenDisk = try String(contentsOf: brokenJsonURL, encoding: .utf8)
+                    requireCheck(brokenDisk == "{corrupt json!!!", "corrupted dog.json was unexpectedly modified on load")
+                    requireCheck(s3.annotator.lastIOError != nil, "expected IO error recorded for corrupted dog.json")
+
+                    // Verify saving conflicted items does not overwrite shared cat.txt / cat.json
+                    s3.updateCaption(for: catPng.id, newCaption: "overwrite_attempt", immediate: true)
+                    let catTxtAfter = try String(contentsOf: catTxtURL, encoding: .utf8)
+                    requireCheck(catTxtAfter == "existing_cat_caption", "conflicted save overwrote shared cat.txt")
+                    requireCheck(s3.dirtyCaptionIds.contains(catPng.id), "conflicted caption should stay dirty")
+
+                    s3.annotator.addShape(
+                        AnnotationShape(label: "intruder", shapeType: .rectangle, points: [AnnotationPoint(x: 1, y: 1), AnnotationPoint(x: 50, y: 50)]),
+                        to: catJpg
+                    )
+                    let catJsonAfter = try String(contentsOf: catJsonURL, encoding: .utf8)
+                    requireCheck(catJsonAfter == validCatJson, "conflicted save overwrote shared cat.json")
+                    requireCheck(s3.annotator.dirtyAnnotationIds.contains(catJpg.imageURL), "conflicted annotation should stay dirty")
+
+                    // Verify non-conflicted dog.png caption still saves normally
+                    s3.updateCaption(for: dogPng.id, newCaption: "good_dog", immediate: true)
+                    let dogTxtAfter = try String(contentsOf: conflictDir.appendingPathComponent("dog.txt"), encoding: .utf8)
+                    requireCheck(dogTxtAfter == "good_dog", "non-conflicted dog.txt did not save")
+
+                    print("SELF-TEST PASS: v=\(TAGCRAFT_VERSION), images=\(s.items.count), shapes0=\(s2.annotator.shapeCount(for: s2.items[0].imageURL)), yolo=\(yRes.files), coco=\(cRes.annotations), conflictChecked=true, corruptBackup=true")
+                } catch {
+                    fputs("SELF-TEST FAIL: unexpected error: \(error)\n", stderr)
+                    exit(1)
+                }
             }
             return
         }

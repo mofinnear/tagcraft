@@ -24,7 +24,7 @@ Built with SwiftUI & AppKit (`arm64` + `x86_64` Universal, macOS 13.0+).
 
 ```bash
 ./build_tagcraft.sh               # Build universal app and install to /Applications/TagCraft.app
-./build_tagcraft.sh --release 1.1.0  # Package universal DMG + SHA256SUMS.txt in dist/
+./build_tagcraft.sh --release 1.1.1  # Package universal DMG + SHA256SUMS.txt in dist/
 ```
 
 ## License

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRCS=("$ROOT/Sources"/*.swift)
-VERSION="${TAGCRAFT_VERSION:-1.1.0}"
+VERSION="${TAGCRAFT_VERSION:-1.1.1}"
 MODE="install"
 DIST_DIR="$ROOT/dist"
 
